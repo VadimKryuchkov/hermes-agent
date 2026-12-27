@@ -392,6 +392,53 @@ def suppress_platform_ver_console() -> None:
         pass  # hardening only — never break an entry point
 
 
+def _platform_answer(table: str, *keys: str) -> tuple:
+    """What ``platform`` asks WMI, from calls that stay inside this process.
+
+    The version is the higher of the two Windows reports: the running build, which a program without a
+    compatibility manifest sees too low, and the one of kernel32.dll, which feature updates can leave behind.
+    The processor is the computer's own, also for an x64 or 32-bit Python on ARM.
+    """
+    if table == "CPU" and keys == ("Architecture",):
+        from hermes_platform.host.facts import _wow64_native_machine
+
+        return ({0x014C: "0", 0x8664: "9", 0xAA64: "12"}[_wow64_native_machine() or 0],)
+    if table != "OS":
+        raise OSError(f"{table} {keys} needs WMI")
+    winreg: Any = importlib.import_module("winreg")
+    windows: Any = getattr(sys, "getwindowsversion")()  # noqa: B009 -- typed for Windows only
+    with winreg.OpenKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion") as key:
+        build_type = winreg.QueryValueEx(key, "CurrentType")[0]
+    running = tuple(windows[:3])
+    version = max(running, tuple(windows.platform_version or running))
+    answers = {"Version": ".".join(map(str, version)),
+               "ProductType": str(windows.product_type), "BuildType": build_type,
+               "ServicePackMajorVersion": str(windows.service_pack_major),
+               "ServicePackMinorVersion": str(windows.service_pack_minor)}
+    return tuple(answers[key] for key in keys)
+
+
+def answer_platform_without_wmi() -> None:
+    """Keep ``platform.uname()`` and everything built on it off WMI on Windows (#177122).
+
+    Since Python 3.12 ``platform.system()``, ``machine()`` and ``win32_ver()`` ask the WMI service, which takes
+    seconds on a computer where it is damaged, in every process. Libraries ask too (truststore at import), so
+    this is done once here. A question not answered here raises ``OSError``: ``platform``'s own fallback.
+    """
+    if not _IS_WINDOWS:
+        return
+    import platform
+
+    if hasattr(platform, "_wmi_query"):
+        def _without_wmi(table, *keys):
+            try:
+                return _platform_answer(table, *keys)
+            except Exception as exc:
+                raise OSError("not supported") from exc
+
+        platform._wmi_query = _without_wmi
+
+
 def _glibc_frees_environ() -> bool:
     """True on glibc < 2.41, whose ``setenv`` of a NEW name reallocs the ``environ`` array
     and frees the old one (2.41+ never frees it, so a concurrent ``getenv`` stays safe)."""
@@ -591,6 +638,7 @@ enable_windows_vt()
 
 disable_cwd_executable_search()
 suppress_platform_ver_console()
+answer_platform_without_wmi()
 install_never_free_environ()
 
 # Every entry point imports this module before its dependency graph.
